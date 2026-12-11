@@ -46,32 +46,42 @@ class GitHubApiQueries(object):
         :param generated_query: string query to be sent to the API
         :return: decoded GraphQL JSON output
         """
-        try:
-            async with self.semaphore:
-                r_async = await self.session.post(
-                    self.__GITHUB_API_URL + self.__GRAPHQL_PATH,
-                    headers=self.headers,
-                    json={"query": generated_query},
-                )
-            result = await r_async.json()
+        max_retries = 5
+        for attempt in range(max_retries):
+            try:
+                async with self.semaphore:
+                    r_async = await self.session.post(
+                        self.__GITHUB_API_URL + self.__GRAPHQL_PATH,
+                        headers=self.headers,
+                        json={"query": generated_query},
+                    )
+                    if r_async.status in (500, 502, 503, 504):
+                        print(f"GraphQL returned {r_async.status}. Retrying ({attempt + 1}/{max_retries})...")
+                        await sleep(self.__ASYNCIO_SLEEP_TIME * (attempt + 1))
+                        continue
+                    r_async.raise_for_status()
+                    result = await r_async.json()
+                    if result is not None:
+                        return result
+            except Exception as e:
+                print(f"aiohttp failed for GraphQL query (attempt {attempt + 1}): {e}")
+                if attempt < max_retries - 1:
+                    await sleep(self.__ASYNCIO_SLEEP_TIME * (attempt + 1))
+                    continue
 
-            if result is not None:
-                return result
-        except ConnectionError:
-            print("aiohttp failed for GraphQL query")
-
-            # Fall back on non-async requests
-            async with self.semaphore:
-                r_requests = post(
-                    self.__GITHUB_API_URL + self.__GRAPHQL_PATH,
-                    headers=self.headers,
-                    json={"query": generated_query},
-                )
+        # Fall back on non-async requests
+        async with self.semaphore:
+            r_requests = post(
+                self.__GITHUB_API_URL + self.__GRAPHQL_PATH,
+                headers=self.headers,
+                json={"query": generated_query},
+            )
+            if r_requests.status_code == 200:
                 result = r_requests.json()
-
                 if result is not None:
                     return result
         return dict()
+
 
     async def query_rest(self, path: str, params: Optional[Dict] = None) -> Dict:
         """
@@ -93,36 +103,46 @@ class GitHubApiQueries(object):
                         headers=self.headers,
                         params=tuple(params.items()),
                     )
+                    if r_async.status == 202:
+                        print("A path returned 202. Retrying...")
+                        await sleep(self.__ASYNCIO_SLEEP_TIME)
+                        continue
+                    if r_async.status in (500, 502, 503, 504):
+                        print(f"REST API returned {r_async.status}. Retrying...")
+                        await sleep(self.__ASYNCIO_SLEEP_TIME)
+                        continue
 
-                if r_async.status == 202:
-                    print("A path returned 202. Retrying...")
-                    await sleep(self.__ASYNCIO_SLEEP_TIME)
-                    continue
+                    r_async.raise_for_status()
+                    result = await r_async.json()
+                    if result is not None:
+                        return result
+            except Exception as e:
+                print(f"aiohttp failed for REST query attempt #{i + 1}: {e}")
 
-                result = await r_async.json()
-
-                if result is not None:
-                    return result
-            except ConnectionError:
-                print("aiohttp failed for REST query attempt #" + str(i + 1))
-
-                # Fall back on non-async requests
+            # Fall back on non-async requests
+            try:
                 async with self.semaphore:
                     r_requests = get(
                         self.__GITHUB_API_URL + path,
                         headers=self.headers,
                         params=tuple(params.items()),
                     )
-
                     if r_requests.status_code == 202:
                         print("A path returned 202. Retrying...")
                         await sleep(self.__ASYNCIO_SLEEP_TIME)
                         continue
+                    elif r_requests.status_code in (500, 502, 503, 504):
+                        print(f"REST fallback returned {r_requests.status_code}. Retrying...")
+                        await sleep(self.__ASYNCIO_SLEEP_TIME)
+                        continue
                     elif r_requests.status_code == 200:
                         return r_requests.json()
+            except Exception as e:
+                print(f"requests fallback failed for REST query attempt #{i + 1}: {e}")
 
-        print("Too many 202s. Data for this repository will be incomplete.")
+        print("Too many retries. Data for this repository will be incomplete.")
         return dict()
+
 
     @staticmethod
     def repos_overview(
